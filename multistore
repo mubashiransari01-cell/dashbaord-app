@@ -1,0 +1,430 @@
+// Stockroom frontend — talks to the Flask backend REST API.
+// Change API_BASE if your backend runs somewhere other than localhost:5000.
+const API_BASE = "http://localhost:5000/api";
+
+let stores = [];
+let products = [];
+let inventory = [];   // inventory rows for the currently selected store
+let movements = [];
+let dashboardData = null;
+let activeTab = "dashboard";
+let selectedStoreId = null;
+
+const bodyEl = document.getElementById("sr-body");
+const statusEl = document.getElementById("sr-status");
+const tabsEl = document.getElementById("sr-tabs");
+
+// ---------------------------------------------------------------------------
+// API helpers
+// ---------------------------------------------------------------------------
+async function api(path, options) {
+  const res = await fetch(API_BASE + path, {
+    headers: { "Content-Type": "application/json" },
+    ...options,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "Request failed");
+  return data;
+}
+
+function toast(message, isError) {
+  const el = document.createElement("div");
+  el.className = "sr-toast" + (isError ? " error" : "");
+  el.textContent = message;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 3000);
+}
+
+// ---------------------------------------------------------------------------
+// data loading
+// ---------------------------------------------------------------------------
+async function loadCore() {
+  const [s, p, d] = await Promise.all([
+    api("/stores"),
+    api("/products"),
+    api("/dashboard"),
+  ]);
+  stores = s;
+  products = p;
+  dashboardData = d;
+  if (!selectedStoreId && stores.length) selectedStoreId = stores[0].id;
+}
+
+async function loadInventoryForSelectedStore() {
+  if (!selectedStoreId) { inventory = []; return; }
+  inventory = await api(`/inventory?store_id=${selectedStoreId}`);
+}
+
+async function loadMovements() {
+  movements = await api("/movements?limit=100");
+}
+
+async function refresh() {
+  await loadCore();
+  if (activeTab === "inventory") await loadInventoryForSelectedStore();
+  if (activeTab === "log") await loadMovements();
+  render();
+}
+
+// ---------------------------------------------------------------------------
+// formatting helpers
+// ---------------------------------------------------------------------------
+function fmtTime(iso) {
+  const d = new Date(iso);
+  return d.toLocaleDateString(undefined, { month: "short", day: "2-digit" }) +
+    " " + d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+}
+function levelPill(qty, reorder) {
+  if (qty <= 0) return '<span class="sr-pill crit">OUT</span>';
+  if (qty <= reorder) return '<span class="sr-pill warn">LOW</span>';
+  return '<span class="sr-pill ok">OK</span>';
+}
+function storeCode(id) {
+  const s = stores.find((x) => x.id === id);
+  return s ? s.code : "—";
+}
+function findInvForProduct(productId) {
+  return inventory.find((i) => i.product_id === productId) || { quantity: 0, reorder_level: 5 };
+}
+
+// ---------------------------------------------------------------------------
+// render
+// ---------------------------------------------------------------------------
+function render() {
+  tabsEl.querySelectorAll(".sr-tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === activeTab));
+
+  if (activeTab === "dashboard") bodyEl.innerHTML = renderDashboard();
+  else if (activeTab === "stores") bodyEl.innerHTML = renderStores();
+  else if (activeTab === "products") bodyEl.innerHTML = renderProducts();
+  else if (activeTab === "inventory") bodyEl.innerHTML = renderInventory();
+  else if (activeTab === "transfer") bodyEl.innerHTML = renderTransfer();
+  else if (activeTab === "log") bodyEl.innerHTML = renderLog();
+
+  wireBody();
+}
+
+function renderDashboard() {
+  const d = dashboardData;
+  if (!d) return `<div class="sr-empty">Loading…</div>`;
+  return `
+    <div class="sr-grid">
+      <div class="sr-stat"><div class="n">${d.store_count}</div><div class="l">Stores</div></div>
+      <div class="sr-stat"><div class="n">${d.product_count}</div><div class="l">Products</div></div>
+      <div class="sr-stat"><div class="n">${d.total_units}</div><div class="l">Units in stock</div></div>
+      <div class="sr-stat"><div class="n" style="color:${d.low_stock.length ? "var(--warn)" : "var(--ok)"}">${d.low_stock.length}</div><div class="l">Low / out of stock</div></div>
+      <div class="sr-stat"><div class="n">Rs ${d.total_value.toLocaleString()}</div><div class="l">Inventory value</div></div>
+    </div>
+    <div class="sr-card">
+      <div class="sr-section-title">Needs attention</div>
+      ${d.low_stock.length ? `
+      <table class="sr-table">
+        <tr><th>Store</th><th>Product</th><th>SKU</th><th>Qty</th><th>Reorder at</th><th>Status</th></tr>
+        ${d.low_stock.map((li) => `
+          <tr>
+            <td><span class="sr-tag">${li.store.code}</span> ${li.store.name}</td>
+            <td>${li.product.name}</td>
+            <td>${li.product.sku}</td>
+            <td>${li.quantity}</td>
+            <td>${li.reorder_level}</td>
+            <td>${levelPill(li.quantity, li.reorder_level)}</td>
+          </tr>`).join("")}
+      </table>` : `<div class="sr-empty">All stock levels are healthy across every store.</div>`}
+    </div>
+  `;
+}
+
+function renderStores() {
+  return `
+    <div class="sr-card">
+      <div class="sr-section-title">Add a store</div>
+      <form class="sr-form" id="form-add-store">
+        <div class="sr-field"><label>Store name</label><input required name="name" placeholder="e.g. Gulberg Branch"/></div>
+        <div class="sr-field"><label>Location</label><input name="location" placeholder="e.g. Gulberg, Lahore"/></div>
+        <button class="sr-btn" type="submit">Add store</button>
+      </form>
+      <div class="sr-note">Each store is automatically assigned the next code number (S01, S02, …).</div>
+    </div>
+    <div class="sr-card">
+      <div class="sr-section-title">Stores (${stores.length})</div>
+      ${stores.length ? `
+      <table class="sr-table">
+        <tr><th>Code</th><th>Name</th><th>Location</th><th></th></tr>
+        ${stores.map((s) => `
+          <tr>
+            <td><span class="sr-tag">${s.code}</span></td>
+            <td>${s.name}</td>
+            <td>${s.location || "—"}</td>
+            <td><button class="sr-btn ghost small" data-del-store="${s.id}">Remove</button></td>
+          </tr>`).join("")}
+      </table>` : `<div class="sr-empty">No stores yet. Add your first one above.</div>`}
+    </div>
+  `;
+}
+
+function renderProducts() {
+  return `
+    <div class="sr-card">
+      <div class="sr-section-title">Add a product</div>
+      <form class="sr-form" id="form-add-product">
+        <div class="sr-field"><label>Product name</label><input required name="name" placeholder="e.g. Denim Jacket"/></div>
+        <div class="sr-field"><label>SKU (optional)</label><input name="sku" placeholder="auto-generated if blank"/></div>
+        <div class="sr-field"><label>Category</label><input name="category" placeholder="e.g. Apparel"/></div>
+        <div class="sr-field"><label>Price (Rs)</label><input name="price" type="number" min="0" step="1" placeholder="0"/></div>
+        <button class="sr-btn" type="submit">Add product</button>
+      </form>
+    </div>
+    <div class="sr-card">
+      <div class="sr-section-title">Catalog (${products.length})</div>
+      ${products.length ? `
+      <table class="sr-table">
+        <tr><th>SKU</th><th>Name</th><th>Category</th><th>Price</th><th></th></tr>
+        ${products.map((p) => `
+          <tr>
+            <td><span class="sr-tag">${p.sku}</span></td>
+            <td>${p.name}</td>
+            <td>${p.category}</td>
+            <td>Rs ${Number(p.price).toLocaleString()}</td>
+            <td><button class="sr-btn ghost small" data-del-product="${p.id}">Remove</button></td>
+          </tr>`).join("")}
+      </table>` : `<div class="sr-empty">No products yet. Add your first one above.</div>`}
+    </div>
+  `;
+}
+
+function renderInventory() {
+  if (!stores.length) return `<div class="sr-empty">Add a store first, then come back to manage its inventory.</div>`;
+  return `
+    <div class="sr-card">
+      <div class="sr-section-title">
+        <span>Inventory by store</span>
+        <select id="select-store">
+          ${stores.map((s) => `<option value="${s.id}" ${s.id === selectedStoreId ? "selected" : ""}>${s.code} — ${s.name}</option>`).join("")}
+        </select>
+      </div>
+      ${products.length ? `
+      <table class="sr-table">
+        <tr><th>SKU</th><th>Product</th><th>Quantity</th><th>Reorder at</th><th>Status</th><th>Adjust</th></tr>
+        ${products.map((p) => {
+          const inv = findInvForProduct(p.id);
+          return `<tr>
+            <td><span class="sr-tag">${p.sku}</span></td>
+            <td>${p.name}</td>
+            <td style="font-family:'IBM Plex Mono',monospace;font-weight:600;">${inv.quantity}</td>
+            <td><input class="sr-qty-input" type="number" min="0" data-reorder="${p.id}" value="${inv.reorder_level}"/></td>
+            <td>${levelPill(inv.quantity, inv.reorder_level)}</td>
+            <td>
+              <button class="sr-icon" data-adjust="${p.id}" data-delta="-1">−</button>
+              <button class="sr-icon" data-adjust="${p.id}" data-delta="1">+</button>
+              <button class="sr-btn ghost small" data-restock="${p.id}">Receive stock</button>
+            </td>
+          </tr>`;
+        }).join("")}
+      </table>` : `<div class="sr-empty">No products in the catalog yet. Add products from the Products tab.</div>`}
+    </div>
+  `;
+}
+
+function renderTransfer() {
+  if (stores.length < 2) return `<div class="sr-empty">You need at least two stores to record a transfer.</div>`;
+  if (!products.length) return `<div class="sr-empty">Add products first, then transfer stock between stores.</div>`;
+  return `
+    <div class="sr-card">
+      <div class="sr-section-title">Transfer stock between stores</div>
+      <form class="sr-form" id="form-transfer">
+        <div class="sr-field"><label>From</label>
+          <select name="from">${stores.map((s) => `<option value="${s.id}">${s.code} — ${s.name}</option>`).join("")}</select>
+        </div>
+        <div class="sr-field"><label>To</label>
+          <select name="to">${stores.map((s) => `<option value="${s.id}">${s.code} — ${s.name}</option>`).join("")}</select>
+        </div>
+        <div class="sr-field"><label>Product</label>
+          <select name="product">${products.map((p) => `<option value="${p.id}">${p.sku} — ${p.name}</option>`).join("")}</select>
+        </div>
+        <div class="sr-field"><label>Quantity</label><input name="qty" type="number" min="1" step="1" value="1" required/></div>
+        <div class="sr-field" style="flex:1;min-width:160px;"><label>Note (optional)</label><input name="note" placeholder="e.g. weekly restock"/></div>
+        <button class="sr-btn" type="submit">Transfer</button>
+      </form>
+    </div>
+  `;
+}
+
+function renderLog() {
+  return `
+    <div class="sr-card">
+      <div class="sr-section-title">Activity log</div>
+      ${movements.length ? `
+      <table class="sr-table">
+        <tr><th>Time</th><th>Type</th><th>Store</th><th>Product</th><th>Qty</th><th>Note</th></tr>
+        ${movements.map((m) => `
+          <tr class="sr-log-row">
+            <td>${fmtTime(m.timestamp)}</td>
+            <td>${m.type === "TRANSFER" ? `TRANSFER → ${m.to_store ? m.to_store.code : "—"}` : m.type}</td>
+            <td><span class="sr-tag">${m.store ? m.store.code : "—"}</span></td>
+            <td>${m.product ? `${m.product.sku} ${m.product.name}` : "—"}</td>
+            <td>${m.quantity}</td>
+            <td>${m.note || ""}</td>
+          </tr>`).join("")}
+      </table>` : `<div class="sr-empty">No stock movements recorded yet.</div>`}
+    </div>
+  `;
+}
+
+// ---------------------------------------------------------------------------
+// event wiring
+// ---------------------------------------------------------------------------
+function wireBody() {
+  const fAddStore = document.getElementById("form-add-store");
+  if (fAddStore) fAddStore.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(fAddStore);
+    const name = fd.get("name").trim();
+    if (!name) return;
+    try {
+      await api("/stores", { method: "POST", body: JSON.stringify({ name, location: fd.get("location").trim() }) });
+      toast("Store added");
+      await refresh();
+    } catch (err) { toast(err.message, true); }
+  });
+
+  const fAddProduct = document.getElementById("form-add-product");
+  if (fAddProduct) fAddProduct.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(fAddProduct);
+    const name = fd.get("name").trim();
+    if (!name) return;
+    try {
+      await api("/products", {
+        method: "POST",
+        body: JSON.stringify({
+          name, sku: fd.get("sku").trim(), category: fd.get("category").trim(), price: fd.get("price") || 0,
+        }),
+      });
+      toast("Product added");
+      await refresh();
+    } catch (err) { toast(err.message, true); }
+  });
+
+  document.querySelectorAll("[data-del-store]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      if (!confirm("Remove this store? Its inventory records will also be removed.")) return;
+      await api(`/stores/${b.dataset.delStore}`, { method: "DELETE" });
+      if (selectedStoreId == b.dataset.delStore) selectedStoreId = null;
+      toast("Store removed");
+      await refresh();
+    });
+  });
+
+  document.querySelectorAll("[data-del-product]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      if (!confirm("Remove this product from the catalog? Its stock records will also be removed.")) return;
+      await api(`/products/${b.dataset.delProduct}`, { method: "DELETE" });
+      toast("Product removed");
+      await refresh();
+    });
+  });
+
+  const selectStore = document.getElementById("select-store");
+  if (selectStore) selectStore.addEventListener("change", async () => {
+    selectedStoreId = Number(selectStore.value);
+    await loadInventoryForSelectedStore();
+    render();
+  });
+
+  document.querySelectorAll("[data-adjust]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const delta = Number(b.dataset.delta);
+      try {
+        await api("/inventory/adjust", {
+          method: "POST",
+          body: JSON.stringify({
+            store_id: selectedStoreId, product_id: Number(b.dataset.adjust), delta,
+            note: delta > 0 ? "Manual increment" : "Manual decrement",
+          }),
+        });
+        await loadInventoryForSelectedStore();
+        dashboardData = await api("/dashboard");
+        render();
+      } catch (err) { toast(err.message, true); }
+    });
+  });
+
+  document.querySelectorAll("[data-restock]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const qty = prompt("How many units are being received?", "10");
+      if (qty === null) return;
+      const n = Number(qty);
+      if (!n || n <= 0) return;
+      try {
+        await api("/inventory/adjust", {
+          method: "POST",
+          body: JSON.stringify({ store_id: selectedStoreId, product_id: Number(b.dataset.restock), delta: n, note: "Stock received" }),
+        });
+        toast("Stock received");
+        await loadInventoryForSelectedStore();
+        dashboardData = await api("/dashboard");
+        render();
+      } catch (err) { toast(err.message, true); }
+    });
+  });
+
+  document.querySelectorAll("[data-reorder]").forEach((inp) => {
+    inp.addEventListener("change", async () => {
+      try {
+        await api("/inventory/reorder", {
+          method: "PUT",
+          body: JSON.stringify({ store_id: selectedStoreId, product_id: Number(inp.dataset.reorder), reorder_level: inp.value }),
+        });
+        await loadInventoryForSelectedStore();
+        render();
+      } catch (err) { toast(err.message, true); }
+    });
+  });
+
+  const fTransfer = document.getElementById("form-transfer");
+  if (fTransfer) fTransfer.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(fTransfer);
+    try {
+      await api("/inventory/transfer", {
+        method: "POST",
+        body: JSON.stringify({
+          from_store_id: Number(fd.get("from")), to_store_id: Number(fd.get("to")),
+          product_id: Number(fd.get("product")), quantity: fd.get("qty"), note: fd.get("note").trim(),
+        }),
+      });
+      toast("Transfer recorded");
+      fTransfer.reset();
+      dashboardData = await api("/dashboard");
+    } catch (err) { toast(err.message, true); }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// tab navigation
+// ---------------------------------------------------------------------------
+tabsEl.addEventListener("click", async (e) => {
+  const tab = e.target.closest(".sr-tab");
+  if (!tab) return;
+  activeTab = tab.dataset.tab;
+  if (activeTab === "inventory") await loadInventoryForSelectedStore();
+  if (activeTab === "log") await loadMovements();
+  render();
+});
+
+// ---------------------------------------------------------------------------
+// startup
+// ---------------------------------------------------------------------------
+(async function init() {
+  try {
+    await loadCore();
+    statusEl.textContent = "Connected to backend";
+    render();
+  } catch (err) {
+    statusEl.textContent = "Cannot reach backend at " + API_BASE;
+    statusEl.classList.add("err");
+    bodyEl.innerHTML = `<div class="sr-empty">
+      Could not connect to the backend API at <strong>${API_BASE}</strong>.<br/>
+      Make sure the Flask server is running (see backend/README.md), then refresh this page.
+    </div>`;
+  }
+})();
